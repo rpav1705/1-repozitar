@@ -1718,6 +1718,70 @@ function jeTitulniStrankaTlakoveNadoby(text: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Šablona F: "Revizní zpráva o zkoušce vyhrazeného zdvihacího zařízení"
+// (např. nůžková pracovní plošina, dle NV č.193/2022 Sb. a EN 280-1 + ověření
+// el. zařízení dle ČSN EN 60204-32). Zpráva má na každé straně patičku
+// "Stránka N z M" (počet stran = M). Číslo zařízení je v poli "Revidované
+// zařízení: ZZ12". POZOR: označení u tohoto pole někdy majitel doplňuje
+// dodatečně (viz poznámka na straně 2 originálu) – bere se jak je v PDF.
+// ---------------------------------------------------------------------------
+
+function jeTitulniStrankaZdvihaciZarizeni(text: string): boolean {
+  return new RegExp(fuzzy("Revizní zpráva o zkoušce vyhrazeného zdvihacího zařízení"), "i").test(text);
+}
+
+/** "Stránka 1 z 2" – kolik stránek PDF tvoří tuhle jednu zprávu (z patičky první strany). */
+function extractPocetStranZdvihaci(lines: string[]): number | null {
+  const raw = findValueAfterLabel(lines, /Stránka\s+\d+\s+z\s+(\d+)/i);
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Zhodnocení technického stavu → "Vyhovuje"/"Nevyhovuje"; jinak prázdné (= ke kontrole). */
+function extractCelkoveHodnoceniZdvihaci(text: string): string {
+  const t = text.replace(/\s+/g, " ");
+  if (/nesplňuje\s+požadavky|není\s+schopn[áéý]\s+provozu/i.test(t)) return "Nevyhovuje";
+  if (/splňuje\s+požadavky\s+bezpečného\s+a\s+spolehlivého\s+provozu/i.test(t)) return "Vyhovuje";
+  return "";
+}
+
+/** Text mezi "Soupis zjištěných závad:" a "Soupis zjištěných nebezpečí:"; null když prázdný / "bez závad". */
+function extractZavadyZdvihaci(lines: string[]): string | null {
+  const start = lines.findIndex((l) => new RegExp(fuzzy("Soupis zjištěných závad:"), "i").test(l));
+  if (start === -1) return null;
+  const konec = lines.findIndex(
+    (l, i) => i > start && new RegExp(fuzzy("Soupis zjištěných nebezpečí:"), "i").test(l)
+  );
+  const text = lines
+    .slice(start + 1, konec === -1 ? undefined : konec)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ");
+  return text && !/^(?:[-–—]+|žádné|bez\s+závad)\.?$/i.test(text) ? text : null;
+}
+
+function extractZdvihaciZarizeniZprava(lines: string[]) {
+  const text = lines.join("\n");
+  const cislo = findValueAfterLabel(lines, /Revidované\s+zařízení\s*:\s*([^\s]+)/i);
+  const ukonceni = findValueAfterLabel(lines, /Datum\s+ukončení\s*:\s*(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})/i);
+  const platnost = findValueAfterLabel(lines, /Platnost\s+revize\s+do\s*:\s*(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})/i);
+  const technik = findValueAfterLabel(lines, /Revizní\s+technik\s+VZZ\s+a\s+VEZ\s*:\s*(.+?)(?:\s{2,}|$)/i);
+  const opravneni = findValueAfterLabel(lines, /Číslo\s+osvědčení\s+VZZ\s*:\s*(\S+)/i);
+  const hodnoceni = extractCelkoveHodnoceniZdvihaci(text);
+  return {
+    cislo_zarizeni: cislo ? cislo.replace(/\s+/g, "") : null,
+    datum_provedeni: ukonceni ? parseFlexibleDate(ukonceni.replace(/\s+/g, "")) : null,
+    novy_termin: platnost ? parseTerminHodnota(platnost.replace(/\s+/g, "")) : null,
+    celkove_hodnoceni: hodnoceni,
+    vysledek_revize: klasifikujVysledekRevize(hodnoceni),
+    zjistena_zavada: extractZavadyZdvihaci(lines),
+    technik_jmeno: technik ? technik.trim() : null,
+    technik_cislo_opravneni: opravneni ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
 
 type Sablona =
   | "spotrebic"
@@ -1725,7 +1789,8 @@ type Sablona =
   | "elektricke_zarizeni"
   | "elektricke_zarizeni_objekt"
   | "elektro_revizero"
-  | "tlakova_nadoba";
+  | "tlakova_nadoba"
+  | "zdvihaci_zarizeni";
 
 /**
  * Podle nadpisu (a u posledních dvou šablon dalšího rozlišovacího popisku)
@@ -1748,6 +1813,7 @@ function detectSablona(lines: string[]): Sablona | null {
     return "spotrebic";
   }
   if (jeTitulniStrankaTlakoveNadoby(text)) return "tlakova_nadoba";
+  if (jeTitulniStrankaZdvihaciZarizeni(text)) return "zdvihaci_zarizeni";
   if (jeTitulniStrankaRevizero(lines)) return "elektro_revizero";
   if (new RegExp(fuzzy("Revidovaný objekt:"), "i").test(text)) {
     return "elektricke_zarizeni_objekt";
@@ -2015,6 +2081,47 @@ export async function parseRevizniZpravyPdf(
           continue;
         }
 
+        zpravy.push({
+          cislo_zarizeni: extracted.cislo_zarizeni,
+          datum_provedeni: extracted.datum_provedeni,
+          novy_termin: extracted.novy_termin,
+          celkove_hodnoceni: extracted.celkove_hodnoceni,
+          vysledek_revize: extracted.vysledek_revize,
+          zjistena_zavada: extracted.zjistena_zavada,
+          technik_jmeno: extracted.technik_jmeno,
+          technik_cislo_opravneni: extracted.technik_cislo_opravneni,
+          stranka,
+          pocet_stran: pocetStran,
+        });
+        stranka += pocetStran;
+        continue;
+      }
+
+      if (sablona === "zdvihaci_zarizeni") {
+        // Víc stránek jedné zprávy ("Stránka N z M" v patičce) – stejný
+        // princip jako u šablony C: řádky dalších stránek se připojí.
+        const pocetStran = extractPocetStranZdvihaci(lines) ?? 1;
+        const vsechnyRadky = [...lines];
+        for (let i = 1; i < pocetStran && stranka + i <= doc.numPages; i++) {
+          vsechnyRadky.push(...(await radkyStranky(stranka + i)));
+        }
+        const extracted = extractZdvihaciZarizeniZprava(vsechnyRadky);
+        const preskocit = (co: string) => {
+          preskoceno.push({ stranka, duvod: `nepodařilo se ${co} (šablona: zdvihací zařízení)` });
+          stranka += pocetStran;
+        };
+        if (!extracted.cislo_zarizeni) {
+          preskocit('najít číslo zařízení (pole "Revidované zařízení:")');
+          continue;
+        }
+        if (!extracted.datum_provedeni) {
+          preskocit('najít datum provedení revize ("Datum ukončení:")');
+          continue;
+        }
+        if (!extracted.novy_termin) {
+          preskocit('rozpoznat termín příští revize ("Platnost revize do:")');
+          continue;
+        }
         zpravy.push({
           cislo_zarizeni: extracted.cislo_zarizeni,
           datum_provedeni: extracted.datum_provedeni,
