@@ -1782,6 +1782,62 @@ function extractZdvihaciZarizeniZprava(lines: string[]) {
 }
 
 // ---------------------------------------------------------------------------
+// Šablona G: "ZPRÁVA O REVIZI / OVĚŘENÍ ELEKTRICKÉ INSTALACE ZAŘÍZENÍ"
+// (např. mostový jeřáb, export z Excelu: "revizní zpráva číslo: 2026_1235 El."
+// v záhlaví každé strany). Číslo zařízení je "ev.č.:" v sekci "Základní
+// technické údaje" (NE "ev.č." technika dole), počet stran z "tato zpráva má
+// : 2 strany", termín z "další revize musí být provedena do: 11/2027".
+// ---------------------------------------------------------------------------
+
+function jeTitulniStrankaElektroOvereni(text: string): boolean {
+  return new RegExp(fuzzy("Zpráva o revizi / ověření elektrické instalace zařízení"), "i").test(text);
+}
+
+function extractPocetStranElektroOvereni(lines: string[]): number | null {
+  const raw = findValueAfterLabel(lines, /tato\s+zpráva\s+má\s*:?\s*(\d+)\s*stran/i);
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Sekce "Zjištěné závady:" až po "Závěr:"; null když "bez zjevných závad" / prázdná. */
+function extractZavadyElektroOvereni(lines: string[]): string | null {
+  const start = lines.findIndex((l) => /^\s*Zjištěné\s+závady\s*:/i.test(l));
+  if (start === -1) return null;
+  const konec = lines.findIndex((l, i) => i > start && /^\s*Závěr\s*:/i.test(l));
+  const text = lines
+    .slice(start + 1, konec === -1 ? undefined : konec)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ");
+  return text && !/^[-–—]*\s*(?:bez\s+zjevných\s+závad|žádné)\.?$/i.test(text) ? text : null;
+}
+
+function extractElektroOvereniZprava(lines: string[]) {
+  const cislo = findValueAfterLabel(lines, /ev\.\s*č\.\s*:\s*([^\s]+)/i);
+  const ukonceni = findValueAfterLabel(lines, /ukončena\s*:\s*(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})/i);
+  const termin = findValueAfterLabel(lines, /další\s+revize\s+musí\s+být\s+provedena\s+do\s*:\s*(\S+)/i);
+  const technik = findValueAfterLabel(lines, /zkoušku\s+provedl\s+RTEZ\s*:\s*(.+?)(?:\s{2,}|\s+ev\.|$)/i);
+  const opravneni = findValueAfterLabel(lines, /zkoušku\s+provedl.*?ev\.\s*č\.\s*:\s*(\S+)/i);
+  const posudek = lines.join(" ").replace(/\s+/g, " ");
+  const hodnoceni = /není\s+z\s+hlediska\s+bezpečnosti\s+schopno/i.test(posudek)
+    ? "Nevyhovuje"
+    : /\bje\s+z\s+hlediska\s+bezpečnosti\s+schopno\s+provozu/i.test(posudek)
+      ? "Vyhovuje"
+      : "";
+  return {
+    cislo_zarizeni: cislo ? cislo.replace(/\s+/g, "") : null,
+    datum_provedeni: ukonceni ? parseFlexibleDate(ukonceni.replace(/\s+/g, "")) : null,
+    novy_termin: termin ? parseTerminHodnota(termin) : null,
+    celkove_hodnoceni: hodnoceni,
+    vysledek_revize: klasifikujVysledekRevize(hodnoceni),
+    zjistena_zavada: extractZavadyElektroOvereni(lines),
+    technik_jmeno: technik ? technik.trim() : null,
+    technik_cislo_opravneni: opravneni ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
 
 type Sablona =
   | "spotrebic"
@@ -1790,7 +1846,8 @@ type Sablona =
   | "elektricke_zarizeni_objekt"
   | "elektro_revizero"
   | "tlakova_nadoba"
-  | "zdvihaci_zarizeni";
+  | "zdvihaci_zarizeni"
+  | "elektro_overeni_zarizeni";
 
 /**
  * Podle nadpisu (a u posledních dvou šablon dalšího rozlišovacího popisku)
@@ -1814,6 +1871,7 @@ function detectSablona(lines: string[]): Sablona | null {
   }
   if (jeTitulniStrankaTlakoveNadoby(text)) return "tlakova_nadoba";
   if (jeTitulniStrankaZdvihaciZarizeni(text)) return "zdvihaci_zarizeni";
+  if (jeTitulniStrankaElektroOvereni(text)) return "elektro_overeni_zarizeni";
   if (jeTitulniStrankaRevizero(lines)) return "elektro_revizero";
   if (new RegExp(fuzzy("Revidovaný objekt:"), "i").test(text)) {
     return "elektricke_zarizeni_objekt";
@@ -2120,6 +2178,47 @@ export async function parseRevizniZpravyPdf(
         }
         if (!extracted.novy_termin) {
           preskocit('rozpoznat termín příští revize ("Platnost revize do:")');
+          continue;
+        }
+        zpravy.push({
+          cislo_zarizeni: extracted.cislo_zarizeni,
+          datum_provedeni: extracted.datum_provedeni,
+          novy_termin: extracted.novy_termin,
+          celkove_hodnoceni: extracted.celkove_hodnoceni,
+          vysledek_revize: extracted.vysledek_revize,
+          zjistena_zavada: extracted.zjistena_zavada,
+          technik_jmeno: extracted.technik_jmeno,
+          technik_cislo_opravneni: extracted.technik_cislo_opravneni,
+          stranka,
+          pocet_stran: pocetStran,
+        });
+        stranka += pocetStran;
+        continue;
+      }
+
+      if (sablona === "elektro_overeni_zarizeni") {
+        // Víc stránek jedné zprávy ("tato zpráva má : N strany") – řádky
+        // dalších stránek se připojí, ať se nezkoušely rozpoznat samostatně.
+        const pocetStran = extractPocetStranElektroOvereni(lines) ?? 1;
+        const vsechnyRadky = [...lines];
+        for (let i = 1; i < pocetStran && stranka + i <= doc.numPages; i++) {
+          vsechnyRadky.push(...(await radkyStranky(stranka + i)));
+        }
+        const extracted = extractElektroOvereniZprava(vsechnyRadky);
+        const preskocit = (co: string) => {
+          preskoceno.push({ stranka, duvod: `nepodařilo se ${co} (šablona: ověření elektrické instalace zařízení)` });
+          stranka += pocetStran;
+        };
+        if (!extracted.cislo_zarizeni) {
+          preskocit('najít číslo zařízení ("ev.č.:")');
+          continue;
+        }
+        if (!extracted.datum_provedeni) {
+          preskocit('najít datum provedení revize ("ukončena:")');
+          continue;
+        }
+        if (!extracted.novy_termin) {
+          preskocit('rozpoznat termín příští revize ("další revize musí být provedena do:")');
           continue;
         }
         zpravy.push({
