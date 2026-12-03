@@ -1487,6 +1487,21 @@ function extractDruhRevizeTlakovaNadoba(lines: string[]): DruhRevize | null {
 }
 
 /**
+ * KOMBINOVANÝ protokol ("Druh revize: provozní a zkouška těsnosti") – provozní
+ * revize (ročně) i zkouška těsnosti (po 5 letech) proběhly společně a protokol
+ * platí pro oba řádky plánu. Vrací druhy v pořadí [provozní, vnitřní]; jinak
+ * (jeden druh nebo pole nejde přečíst) prázdné pole. Záměrně se řídí JEN polem
+ * "Druh revize:" – věta "následující zkouška těsnosti" je i v čistě provozních
+ * protokolech a o provedené zkoušce nic neříká.
+ */
+function extractKombinovaneDruhyTlakovaNadoba(lines: string[]): DruhRevize[] {
+  const raw = hodnotaZaPopiskem(lines, "Druh revize:");
+  if (!raw) return [];
+  const text = bezMezer(raw).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  return /provoz/.test(text) && /tesnost|vnitr/.test(text) ? ["provozni", "vnitrni"] : [];
+}
+
+/**
  * Druh revize z hodnoty pole "Druh revize:"; když se pole z OCR nepodařilo
  * přečíst (popisek poškozený), appka druh odvodí z textu protokolu –
  * "Revize provozní:" / "Revize vnitřní:" v části "Průběh a výsledek revize".
@@ -2096,21 +2111,36 @@ export async function parseRevizniZpravyPdf(
         );
         // Sestava nádob = jeden protokol pro víc zařízení: každé dostane vlastní
         // zprávu se stejnými údaji (stejná stránka, různé číslo zařízení).
+        // Kombinovaný protokol (provozní revize + zkouška těsnosti) = dvě zprávy
+        // pro každé zařízení (stejná stránka, jiný druh): provozní s termínem z
+        // "Platnost revizní zprávy je do", těsnost s termínem z "následující
+        // zkouška těsnosti". Bez přečteného druhého termínu zůstane jen provozní
+        // (těsnost se pak dosadí jen jako termín, viz dalsi_terminy).
+        const terminVnitrni = dalsiTerminy.find((t) => t.druh === "vnitrni")?.termin ?? null;
+        const kombinovane = extractKombinovaneDruhyTlakovaNadoba(vsechnyRadky);
+        const druhy: { druh: DruhRevize | null | undefined; termin: Date; dalsi: DalsiTermin[] }[] = [
+          { druh: extracted.druh_revize, termin: extracted.novy_termin, dalsi: dalsiTerminy },
+        ];
+        if (kombinovane.length === 2 && extracted.druh_revize === "provozni" && terminVnitrni) {
+          druhy.push({ druh: "vnitrni", termin: terminVnitrni, dalsi: [] });
+        }
         for (const cislo of extracted.cisla_zarizeni) {
-          zpravy.push({
-            cislo_zarizeni: cislo,
-            datum_provedeni: datumProvedeni,
-            novy_termin: extracted.novy_termin,
-            celkove_hodnoceni: extracted.celkove_hodnoceni,
-            vysledek_revize: extracted.vysledek_revize,
-            zjistena_zavada: extracted.zjistena_zavada,
-            technik_jmeno: extracted.technik_jmeno,
-            technik_cislo_opravneni: extracted.technik_cislo_opravneni,
-            stranka,
-            pocet_stran: pocetStran,
-            druh_revize: extracted.druh_revize,
-            dalsi_terminy: dalsiTerminy,
-          });
+          for (const { druh, termin, dalsi } of druhy) {
+            zpravy.push({
+              cislo_zarizeni: cislo,
+              datum_provedeni: datumProvedeni,
+              novy_termin: termin,
+              celkove_hodnoceni: extracted.celkove_hodnoceni,
+              vysledek_revize: extracted.vysledek_revize,
+              zjistena_zavada: extracted.zjistena_zavada,
+              technik_jmeno: extracted.technik_jmeno,
+              technik_cislo_opravneni: extracted.technik_cislo_opravneni,
+              stranka,
+              pocet_stran: pocetStran,
+              druh_revize: druh,
+              dalsi_terminy: dalsi,
+            });
+          }
         }
         stranka += pocetStran;
         continue;
