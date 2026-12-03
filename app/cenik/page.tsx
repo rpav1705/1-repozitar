@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import {
   collection,
   doc,
@@ -29,6 +29,7 @@ import {
 import { sanitizeDocId } from "@/lib/revizniZpravyFirestore";
 import { parseCenikXlsx } from "@/lib/xlsxCenik";
 import { useTypRevize } from "@/lib/TypRevizeContext";
+import * as XLSX from "xlsx";
 
 const BATCH_SIZE = 500;
 
@@ -510,6 +511,7 @@ const PLAN_TABLE_LIMIT = 5000;
 
 type PlanTerminRow = {
   cislo_zarizeni: string;
+  popis: string;
   termin: Date;
 };
 
@@ -537,7 +539,11 @@ function usePlanTerminy() {
           // Řádky bez termínu (stav "chybi_termin") appka do měsíčního přehledu
           // nezahrnuje – nedají se zařadit do žádného konkrétního měsíce.
           if (!cislo_zarizeni || !(data.termin instanceof Timestamp)) return;
-          loaded.push({ cislo_zarizeni, termin: data.termin.toDate() });
+          loaded.push({
+            cislo_zarizeni,
+            popis: typeof data.popis === "string" ? data.popis : "",
+            termin: data.termin.toDate(),
+          });
         });
         setRows(loaded);
       } catch (err) {
@@ -606,6 +612,88 @@ function spocitatMesicniNaklady(planRows: PlanTerminRow[], cenyPodleZarizeni: Ma
   return Array.from(podleMesice.values()).sort((a, b) => a.mesicKlic.localeCompare(b.mesicKlic));
 }
 
+type SkupinaCeny = {
+  cena: number | null; // null = zařízení bez ceny v ceníku
+  pocet: number;
+  soucet: number;
+};
+
+type PolozkaMesice = {
+  cislo_zarizeni: string;
+  popis: string;
+  cena: number | null;
+  termin: Date;
+};
+
+/**
+ * Rozpad nákladů jednoho měsíce: zařízení seskupená podle ceny za kus (cena
+ * z ceníku bývá stejná pro celé skupiny – např. prodlužovačky) a plný seznam
+ * zařízení. Popis bere z plánu, případně z ceníku, když v plánu chybí.
+ */
+function rozpadMesice(
+  planRows: PlanTerminRow[],
+  cenyPodleZarizeni: Map<string, number>,
+  popisyPodleZarizeni: Map<string, string>,
+  klic: string
+): { skupiny: SkupinaCeny[]; polozky: PolozkaMesice[] } {
+  const polozky: PolozkaMesice[] = planRows
+    .filter((r) => mesicKlic(r.termin) === klic)
+    .map((r) => ({
+      cislo_zarizeni: r.cislo_zarizeni,
+      popis: r.popis || popisyPodleZarizeni.get(r.cislo_zarizeni) || "",
+      cena: cenyPodleZarizeni.get(r.cislo_zarizeni) ?? null,
+      termin: r.termin,
+    }))
+    .sort((a, b) => a.cislo_zarizeni.localeCompare(b.cislo_zarizeni, "cs", { numeric: true }));
+
+  const podleCeny = new Map<number | null, SkupinaCeny>();
+  for (const p of polozky) {
+    const skupina = podleCeny.get(p.cena) ?? { cena: p.cena, pocet: 0, soucet: 0 };
+    skupina.pocet += 1;
+    skupina.soucet += p.cena ?? 0;
+    podleCeny.set(p.cena, skupina);
+  }
+  // Nejdražší skupiny nahoře, zařízení bez ceny úplně dole.
+  const skupiny = Array.from(podleCeny.values()).sort((a, b) => (b.cena ?? -1) - (a.cena ?? -1));
+  return { skupiny, polozky };
+}
+
+/** Excel s rozpadem nákladů jednoho měsíce: list "Souhrn" (po cenách) + list "Zařízení". */
+function exportujMesicDoExcelu(
+  mesicDatum: Date,
+  klic: string,
+  rozpad: { skupiny: SkupinaCeny[]; polozky: PolozkaMesice[] }
+) {
+  const celkem = rozpad.skupiny.reduce((sum, s) => sum + s.soucet, 0);
+  const pocet = rozpad.polozky.length;
+
+  const souhrn: (string | number)[][] = [
+    [`Náklady na revize – ${formatMesic(mesicDatum)}`],
+    [],
+    ["Cena za kus (Kč)", "Počet zařízení", "Cena celkem (Kč)"],
+    ...rozpad.skupiny.map((s) => [s.cena === null ? "bez ceny v ceníku" : s.cena, s.pocet, s.cena === null ? "" : s.soucet]),
+    [],
+    ["Celkem", pocet, celkem],
+  ];
+  const listSouhrn = XLSX.utils.aoa_to_sheet(souhrn);
+  listSouhrn["!cols"] = [{ wch: 22 }, { wch: 16 }, { wch: 18 }];
+
+  const listZarizeni = XLSX.utils.json_to_sheet(
+    rozpad.polozky.map((p) => ({
+      "Číslo zařízení": p.cislo_zarizeni,
+      Popis: p.popis,
+      "Cena (Kč)": p.cena ?? "",
+      "Revize platná do": p.termin.toLocaleDateString("cs-CZ", { timeZone: "UTC" }),
+    }))
+  );
+  listZarizeni["!cols"] = [{ wch: 16 }, { wch: 55 }, { wch: 12 }, { wch: 18 }];
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, listSouhrn, "Souhrn");
+  XLSX.utils.book_append_sheet(workbook, listZarizeni, "Zařízení");
+  XLSX.writeFile(workbook, `naklady-revize-${klic}-${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
 function formatMesic(d: Date): string {
   const text = d.toLocaleDateString("cs-CZ", { month: "long", year: "numeric", timeZone: "UTC" });
   return text.charAt(0).toUpperCase() + text.slice(1);
@@ -623,6 +711,10 @@ function MesicniNaklady({ cenikRows, cenikLoading }: { cenikRows: CenikRow[] | n
   const cenyPodleZarizeni = new Map<string, number>();
   (cenikRows ?? []).forEach((r) => cenyPodleZarizeni.set(r.cislo_zarizeni, r.cena));
 
+  const popisyPodleZarizeni = new Map<string, string>();
+  (cenikRows ?? []).forEach((r) => popisyPodleZarizeni.set(r.cislo_zarizeni, r.popis));
+  const [vybranyMesic, setVybranyMesic] = useState<string | null>(null);
+
   const loading = planLoading || cenikLoading;
   const mesice = planRows ? spocitatMesicniNaklady(planRows, cenyPodleZarizeni) : [];
   const dnesniMesic = mesicKlic(new Date());
@@ -635,7 +727,7 @@ function MesicniNaklady({ cenikRows, cenikLoading }: { cenikRows: CenikRow[] | n
       </div>
       <div className="flex flex-col gap-3 px-[18px] py-5">
         <p className="text-[12.5px] text-gray-500">
-          Za každý měsíc appka sečte cenu (z ceníku výš) u zařízení, jejichž „Revize platná do“ do
+          Kliknutím na měsíc se zobrazí rozpad nákladů a jde exportovat do Excelu. Za každý měsíc appka sečte cenu (z ceníku výš) u zařízení, jejichž „Revize platná do“ do
           daného měsíce spadá. Zařízení bez ceny v ceníku appka nezapočítá do součtu – jen jich u
           měsíce vypíše počet, ať je vidět, že cena za daný měsíc nemusí být úplná.
         </p>
@@ -666,10 +758,25 @@ function MesicniNaklady({ cenikRows, cenikLoading }: { cenikRows: CenikRow[] | n
                 </tr>
               </thead>
               <tbody>
-                {mesice.map((m) => (
+                {mesice.map((m) => {
+                  const otevreny = vybranyMesic === m.mesicKlic;
+                  const rozpad =
+                    otevreny && planRows
+                      ? rozpadMesice(planRows, cenyPodleZarizeni, popisyPodleZarizeni, m.mesicKlic)
+                      : null;
+                  return (
+                  <Fragment key={m.mesicKlic}>
                   <tr
-                    key={m.mesicKlic}
-                    className={`border-b border-gray-100 ${m.mesicKlic === dnesniMesic ? "bg-blue-50" : ""}`}
+                    onClick={() => setVybranyMesic(otevreny ? null : m.mesicKlic)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setVybranyMesic(otevreny ? null : m.mesicKlic);
+                      }
+                    }}
+                    tabIndex={0}
+                    aria-expanded={otevreny}
+                    className={`cursor-pointer border-b border-gray-100 hover:bg-gray-50 ${m.mesicKlic === dnesniMesic ? "bg-blue-50" : ""}`}
                   >
                     <td className="py-1.5 pr-4 font-semibold">
                       {formatMesic(m.mesicDatum)}
@@ -686,7 +793,72 @@ function MesicniNaklady({ cenikRows, cenikLoading }: { cenikRows: CenikRow[] | n
                     </td>
                     <td className="py-1.5 pr-4 font-semibold">{formatCena(m.celkovaCena)}</td>
                   </tr>
-                ))}
+                  {rozpad && (
+                    <tr className="border-b border-gray-100 bg-gray-50">
+                      <td colSpan={4} className="px-3 py-3">
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-bold">Rozpad nákladů – {formatMesic(m.mesicDatum)}</span>
+                          <button
+                            type="button"
+                            onClick={() => exportujMesicDoExcelu(m.mesicDatum, m.mesicKlic, rozpad)}
+                            className="rounded-md bg-navy px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-navy-dark"
+                          >
+                            Export do Excelu
+                          </button>
+                        </div>
+                        <table className="mb-3 w-full max-w-xl text-left text-[12.5px]">
+                          <thead>
+                            <tr className="border-b border-gray-200 text-gray-500">
+                              <th className="py-1 pr-4 font-semibold">Cena za kus</th>
+                              <th className="py-1 pr-4 font-semibold">Počet zařízení</th>
+                              <th className="py-1 font-semibold">Cena celkem</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rozpad.skupiny.map((sk) => (
+                              <tr key={sk.cena ?? "bez-ceny"} className="border-b border-gray-100">
+                                <td className="py-1 pr-4">
+                                  {sk.cena === null ? (
+                                    <span className="text-status-warn">bez ceny v ceníku</span>
+                                  ) : (
+                                    formatCena(sk.cena)
+                                  )}
+                                </td>
+                                <td className="py-1 pr-4">{sk.pocet}</td>
+                                <td className="py-1">{sk.cena === null ? "—" : formatCena(sk.soucet)}</td>
+                              </tr>
+                            ))}
+                            <tr className="font-bold">
+                              <td className="py-1 pr-4">Celkem</td>
+                              <td className="py-1 pr-4">{rozpad.polozky.length}</td>
+                              <td className="py-1">{formatCena(rozpad.skupiny.reduce((sum, sk) => sum + sk.soucet, 0))}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                        <details>
+                          <summary className="cursor-pointer text-[12px] text-accent">
+                            Zobrazit seznam zařízení ({rozpad.polozky.length})
+                          </summary>
+                          <div className="mt-2 max-h-80 overflow-y-auto">
+                            <table className="w-full text-left text-[12px]">
+                              <tbody>
+                                {rozpad.polozky.map((p) => (
+                                  <tr key={p.cislo_zarizeni} className="border-b border-gray-100">
+                                    <td className="py-1 pr-4 font-semibold">{p.cislo_zarizeni}</td>
+                                    <td className="py-1 pr-4">{p.popis || "—"}</td>
+                                    <td className="py-1">{p.cena === null ? "—" : formatCena(p.cena)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </details>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
+                  );
+                })}
               </tbody>
             </table>
             {celkemBezCeny > 0 && (
