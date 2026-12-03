@@ -1316,6 +1316,11 @@ const DIAKRITIKA_TRIDY: Record<string, string> = {
   ř: "rř", š: "sš", ť: "tť", ú: "uúů", ů: "uúů", ý: "yý", ž: "zž",
 };
 
+/** Základní písmeno (bez diakritiky) -> třída povolující i jeho varianty s diakritikou. */
+const ZAKLADNI_PISMENA_TRIDY: Record<string, string> = Object.fromEntries(
+  Object.values(DIAKRITIKA_TRIDY).map((trida) => [trida[0], trida])
+);
+
 /**
  * Jako fuzzy(), navíc každý znak s diakritikou povolí i bez ní (viz
  * DIAKRITIKA_TRIDY) a dvojtečku v popisku i jako ; . , (OCR ji občas přečte
@@ -1328,7 +1333,11 @@ function fuzzyD(label: string): string {
     .split("")
     .map((ch) => {
       if (ch === ":") return "[:;.,]\\s*";
-      const trida = DIAKRITIKA_TRIDY[ch.toLowerCase()];
+      // Písmeno s diakritikou povolí i bez ní, a naopak písmeno BEZ diakritiky
+      // povolí i s ní – OCR (hlavně při vyšším rozlišení) občas přidá čárku/háček
+      // navíc ("révize" místo "revize") a popisek by se jinak vůbec nenašel.
+      const mala = ch.toLowerCase();
+      const trida = DIAKRITIKA_TRIDY[mala] ?? ZAKLADNI_PISMENA_TRIDY[mala];
       return (trida ? `[${trida}]` : escapeRegExpChar(ch)) + "\\s*";
     })
     .join("");
@@ -1474,6 +1483,20 @@ function extractDruhRevizeTlakovaNadoba(lines: string[]): DruhRevize | null {
   // Zkouška těsnosti je pětiletá kontrola, stejně jako vnitřní revize.
   if (/tesnost/.test(text)) return "vnitrni";
   if (/zkou|tlak/.test(text)) return "zkouska";
+  return null;
+}
+
+/**
+ * Druh revize z hodnoty pole "Druh revize:"; když se pole z OCR nepodařilo
+ * přečíst (popisek poškozený), appka druh odvodí z textu protokolu –
+ * "Revize provozní:" / "Revize vnitřní:" v části "Průběh a výsledek revize".
+ */
+function druhRevizeTlakovaNadobaSNahradou(lines: string[]): DruhRevize | null {
+  const zPole = extractDruhRevizeTlakovaNadoba(lines);
+  if (zPole) return zPole;
+  const text = bezMezer(lines.join(" ")).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  if (/reviz[eé]provozn/.test(text)) return "provozni";
+  if (/reviz[eé]vnitrn/.test(text)) return "vnitrni";
   return null;
 }
 
@@ -1686,7 +1709,7 @@ function precistTechnikaZTextu(text: string): Technik {
 
 function extractTlakovaNadobaZprava(lines: string[]) {
   const { vysledek_revize, zjistena_zavada, celkove_hodnoceni } = extractVysledekTlakovaNadoba(lines);
-  const druh_revize = extractDruhRevizeTlakovaNadoba(lines);
+  const druh_revize = druhRevizeTlakovaNadobaSNahradou(lines);
   return {
     dalsi_terminy: extractDalsiTerminyTlakovaNadoba(lines, druh_revize),
     cisla_zarizeni: extractCislaZarizeniTlakovaNadoba(lines),
