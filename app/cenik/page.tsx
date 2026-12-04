@@ -425,6 +425,9 @@ function CenikPrehled({
   error: string;
 }) {
   const [searchText, setSearchText] = useState("");
+  // Ceník má tisíce řádků a zabírá celou stránku – ve výchozím stavu je
+  // sbalený a rozbalí se kliknutím na záhlaví.
+  const [rozbaleno, setRozbaleno] = useState(false);
   const trimmedSearch = searchText.trim();
   const searchNeedle = trimmedSearch ? normalizeSearchText(trimmedSearch) : "";
 
@@ -439,13 +442,24 @@ function CenikPrehled({
 
   return (
     <div className="overflow-hidden rounded-lg bg-white shadow-sm">
-      <div className="flex items-center justify-between bg-navy px-[18px] py-2.5 text-[13px] font-bold text-white">
-        <span>Ceník</span>
+      <button
+        type="button"
+        onClick={() => setRozbaleno((v) => !v)}
+        aria-expanded={rozbaleno}
+        className="flex w-full cursor-pointer items-center justify-between bg-navy px-[18px] py-2.5 text-left text-[13px] font-bold text-white transition-colors hover:bg-navy-dark"
+      >
+        <span>
+          <span className="mr-2 inline-block w-3 text-[11px]">{rozbaleno ? "▼" : "▶"}</span>
+          Ceník
+        </span>
         <span className="text-[12px] font-normal text-white/60">
           {rows ? `${visibleRows.length} záznamů` : loading ? "Načítám…" : "0 záznamů"}
+          {!rozbaleno && " – klikni pro zobrazení"}
         </span>
-      </div>
+      </button>
 
+      {rozbaleno && (
+      <>
       <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 px-[18px] py-3">
         <span className="text-[11px] font-bold uppercase tracking-wide text-navy">Vyhledávání:</span>
         <input
@@ -500,6 +514,8 @@ function CenikPrehled({
             </tbody>
           </table>
         </div>
+      )}
+      </>
       )}
     </div>
   );
